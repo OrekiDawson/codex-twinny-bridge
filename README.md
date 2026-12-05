@@ -73,6 +73,8 @@ codex-twinny-bridge install
 
 离线安装时，先从 [GitHub Releases](https://github.com/OrekiDawson/Twinny/releases) 下载所需版本的完整 `.tgz` 包，再将文件路径替换为实际路径：
 
+发行包包含 Linux x64、Windows x64 和 macOS Intel/Apple Silicon 的原生桥接程序。
+
 ```sh
 npm install -g "./codex-twinny-bridge-VERSION.tgz" --offline --no-audit --no-fund
 codex-twinny-bridge install

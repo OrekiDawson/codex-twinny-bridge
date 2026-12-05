@@ -1,6 +1,6 @@
 use std::collections::VecDeque;
 use std::path::Path;
-use std::process::{ExitStatus, Stdio};
+use std::process::ExitStatus;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
@@ -9,17 +9,17 @@ use std::sync::{
 use serde_json::{Value, json};
 use thiserror::Error;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::process::{ChildStderr, ChildStdin, ChildStdout, Command};
+use tokio::process::{ChildStderr, ChildStdin, ChildStdout};
 
 use crate::process::{
-    ManagedProcess, ProcessError, ProcessTreeTerminationHandle, ProcessWaitError,
+    ManagedProcess, ProcessError, ProcessSpec, ProcessTreeTerminationHandle, ProcessWaitError,
 };
 
 const MAX_QUEUED_EVENTS: usize = 1024;
 const MAX_QUEUED_EVENT_BYTES: usize = 8 * 1024 * 1024;
 const MAX_STREAM_LINE_BYTES: usize = 8 * 1024 * 1024;
 
-#[derive(Debug, Error)]
+#[derive(Error)]
 pub enum AppServerError {
     #[error("failed to start Codex App Server: {0}")]
     Spawn(#[source] std::io::Error),
@@ -79,7 +79,19 @@ pub enum AppServerError {
     EventBufferLimit { termination_error: Option<String> },
 }
 
-#[derive(Debug, PartialEq)]
+impl std::fmt::Debug for AppServerError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Remote { .. } => formatter.write_str("Remote { 错误: [REDACTED] }"),
+            _ => formatter
+                .debug_tuple("AppServerError")
+                .field(&self.to_string())
+                .finish(),
+        }
+    }
+}
+
+#[derive(PartialEq)]
 pub enum AppServerEvent {
     Notification(Value),
     ServerRequest(Value),
@@ -89,6 +101,22 @@ pub enum AppServerEvent {
     StdoutClosed,
     StderrClosed,
     Exited(ExitStatus),
+}
+
+// 事件仍保留上游原文，默认调试输出不泄露会话、审批或标准错误内容。
+impl std::fmt::Debug for AppServerEvent {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Notification(_) => formatter.write_str("Notification([REDACTED])"),
+            Self::ServerRequest(_) => formatter.write_str("ServerRequest([REDACTED])"),
+            Self::Response(_) => formatter.write_str("Response([REDACTED])"),
+            Self::Message(_) => formatter.write_str("Message([REDACTED])"),
+            Self::Stderr(_) => formatter.write_str("Stderr([REDACTED])"),
+            Self::StdoutClosed => formatter.write_str("StdoutClosed"),
+            Self::StderrClosed => formatter.write_str("StderrClosed"),
+            Self::Exited(status) => formatter.debug_tuple("Exited").field(status).finish(),
+        }
+    }
 }
 
 struct StreamEvent {
@@ -326,19 +354,39 @@ impl AppServerProcess {
         working_directory: impl AsRef<Path>,
         codex_home: Option<&Path>,
     ) -> Result<Self, AppServerError> {
-        let mut command = Command::new(binary.as_ref());
-        command
-            .args(app_server_args())
-            .current_dir(working_directory)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+        Self::启动并配置_bash_钩子(binary, working_directory, codex_home, None).await
+    }
 
-        if let Some(home) = codex_home {
-            command.env("CODEX_HOME", home);
+    /// 接收由调用方管理生命周期和信任状态的 Bash 上下文 hook 命令。
+    pub async fn 启动并配置_bash_钩子(
+        binary: impl AsRef<Path>,
+        working_directory: impl AsRef<Path>,
+        codex_home: Option<&Path>,
+        hook_command: Option<&str>,
+    ) -> Result<Self, AppServerError> {
+        let 工作目录 =
+            std::path::absolute(working_directory.as_ref()).map_err(AppServerError::Spawn)?;
+        // 相对可执行路径交给底层进程 API，保持既有平台解析语义。
+        let mut 配置 = ProcessSpec::new(binary.as_ref(), &工作目录).args(app_server_args());
+        if let Some(命令) = hook_command {
+            配置 = 配置.args(["-c", "features.hooks=true"])
+                .arg("-c")
+                .arg(format!(
+                    "hooks.PreToolUse=[{{matcher=\"^Bash$\",hooks=[{{type=\"command\",command={},timeout=10}}]}}]",
+                    serde_json::to_string(命令).expect("string serialization cannot fail")
+                ));
         }
-
-        let mut child = ManagedProcess::spawn(command).map_err(AppServerError::Spawn)?;
+        if let Some(home) = codex_home {
+            let 主目录 = std::path::absolute(工作目录.join(home)).map_err(AppServerError::Spawn)?;
+            配置 = 配置.env("CODEX_HOME", 主目录.as_os_str());
+        }
+        if std::env::var_os("NO_COLOR").is_none() {
+            配置 = 配置.env("NO_COLOR", "1");
+        }
+        let mut child = 配置.spawn().map_err(|错误| match 错误 {
+            ProcessError::Io(错误) => AppServerError::Spawn(错误),
+            其他 => AppServerError::ProcessTreeTermination(其他.to_string()),
+        })?;
         let stdin = child.take_stdin().expect("piped stdin must be present");
         let stdout = child.take_stdout().expect("piped stdout must be present");
         let stderr = child.take_stderr().expect("piped stderr must be present");
@@ -984,14 +1032,14 @@ fn request_envelope(id: u64, method: &str, params: Value) -> Value {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::{
         AppServerError, AppServerEvent, AppServerProcess, LimitedLineError, ManagedProcess,
         ResponseDeliveryGuard, StreamEvent, app_server_args, classify_message,
         event_queue_over_limit, pop_queued_event, read_limited_line, 响应信封有效,
         是否为指定请求消息, 是否为服务端请求,
     };
-    use serde_json::json;
+    use serde_json::{Value, json};
     use std::collections::VecDeque;
     use std::process::Stdio;
     use std::sync::{
@@ -1002,11 +1050,37 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
     use tokio::process::Command;
 
+    #[test]
+    fn 调试输出不泄露事件内容且调用方保留原文() {
+        let 原文 = "sensitive-token";
+        let 事件 = [
+            AppServerEvent::Notification(json!({"message": 原文})),
+            AppServerEvent::ServerRequest(json!({"message": 原文})),
+            AppServerEvent::Response(json!({"message": 原文})),
+            AppServerEvent::Message(json!({"message": 原文})),
+            AppServerEvent::Stderr(原文.into()),
+        ];
+        for 项 in 事件 {
+            assert!(!format!("{项:?}").contains(原文));
+            match 项 {
+                AppServerEvent::Notification(值)
+                | AppServerEvent::ServerRequest(值)
+                | AppServerEvent::Response(值)
+                | AppServerEvent::Message(值) => assert_eq!(值["message"], 原文),
+                AppServerEvent::Stderr(值) => assert_eq!(值, 原文),
+                _ => unreachable!(),
+            }
+        }
+    }
+
     fn spawn_test_child(command: Command) -> std::io::Result<ManagedProcess> {
         ManagedProcess::spawn(command)
     }
 
-    async fn test_app_server(windows_script: &str, unix_script: &str) -> AppServerProcess {
+    pub(in crate::codex) async fn test_app_server(
+        windows_script: &str,
+        unix_script: &str,
+    ) -> AppServerProcess {
         test_app_server_with_unix_shell("sh", windows_script, unix_script).await
     }
 
@@ -1104,6 +1178,240 @@ mod tests {
             r#"IFS= read -r request; printf '%s\n' '{"method":"turn/started"}'; printf '%s\n' '{"id":17,"result":{"ok":true}}'; exec sleep 60"#,
         )
         .await
+    }
+
+    #[tokio::test]
+    async fn 连接并发请求并处理服务端审批() {
+        use crate::codex::connection::Codex连接;
+        let process = test_app_server(
+            r#"$null=[Console]::In.ReadLine(); $null=[Console]::In.ReadLine(); [Console]::Out.WriteLine('{"id":"approval","method":"item/tool/call","params":{}}'); [Console]::Out.WriteLine('{"id":2,"result":{"value":2}}'); $reply=[Console]::In.ReadLine(); if ($reply -ne '{"id":"approval","result":{"accepted":true}}') { exit 2 }; [Console]::Out.WriteLine('{"id":1,"result":{"value":1}}'); Start-Sleep -Seconds 60"#,
+            r#"IFS= read -r a; IFS= read -r b; printf '%s\n' '{"id":"approval","method":"item/tool/call","params":{}}' '{"id":2,"result":{"value":2}}'; IFS= read -r reply; [ "$reply" = '{"id":"approval","result":{"accepted":true}}' ] || exit 2; printf '%s\n' '{"id":1,"result":{"value":1}}'; exec sleep 60"#,
+        ).await;
+        let (connection, mut events) = Codex连接::启动(process);
+        let a = connection.请求("first", json!({}));
+        let b = connection.请求("second", json!({}));
+        let approve = async {
+            let event = events.recv().await.unwrap();
+            assert!(matches!(event, AppServerEvent::ServerRequest(_)));
+            connection
+                .回复服务端(json!("approval"), json!({"accepted": true}))
+                .await
+                .unwrap();
+        };
+        let (a, b, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(a, b, approve)
+        })
+        .await
+        .unwrap();
+        assert_eq!(a.unwrap(), json!({"value": 1}));
+        assert_eq!(b.unwrap(), json!({"value": 2}));
+        connection.关闭().await.unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "requires TWINNY_TEST_CODEX and an isolated TWINNY_TEST_CODEX_HOME"]
+    async fn 官方应用服务加载带引号的_bash_hook() {
+        let 程序 = std::env::var_os("TWINNY_TEST_CODEX").expect("test Codex binary");
+        let 主目录 = std::env::var_os("TWINNY_TEST_CODEX_HOME").expect("isolated test home");
+        let 主目录 = std::path::Path::new(&主目录);
+        let 脚本 = 主目录.join("hook space 'quoted'.ps1");
+        let 路径 = 脚本.to_str().expect("UTF-8 test path");
+        let 命令 = if cfg!(windows) {
+            format!("& '{}'", 路径.replace('\'', "''"))
+        } else {
+            format!("'{}'", 路径.replace('\'', "'\\''"))
+        };
+        let mut 进程 =
+            AppServerProcess::启动并配置_bash_钩子(程序, 主目录, Some(主目录), Some(&命令))
+                .await
+                .unwrap();
+        tokio::time::timeout(Duration::from_secs(30), 进程.initialize(
+            1,
+            json!({"clientInfo":{"name":"twinny-smoke","version":"0.1.0"},"capabilities":{"experimentalApi":true}}),
+        )).await.unwrap().unwrap();
+        let 响应 = tokio::time::timeout(
+            Duration::from_secs(30),
+            进程.request(2, "hooks/list", json!({"cwds":[主目录.to_str().unwrap()]})),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let 条目 = 响应["result"]["data"].as_array().expect("hook list");
+        let 匹配: Vec<_> = 条目
+            .iter()
+            .flat_map(|项| 项["hooks"].as_array().into_iter().flatten())
+            .filter(|hook| {
+                hook["command"] == 命令
+                    && hook["matcher"] == "^Bash$"
+                    && hook["source"] == "sessionFlags"
+                    && hook["enabled"] == true
+            })
+            .collect();
+        assert_eq!(匹配.len(), 1);
+        assert!(匹配[0]["key"].as_str().is_some_and(|值| !值.is_empty()));
+        assert!(
+            匹配[0]["currentHash"]
+                .as_str()
+                .is_some_and(|值| !值.is_empty())
+        );
+        进程.terminate_and_wait().await.unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "requires TWINNY_TEST_CODEX and an isolated TWINNY_TEST_CODEX_HOME"]
+    async fn 官方进程并发读取会话() {
+        use crate::codex::connection::Codex连接;
+        let binary = std::env::var_os("TWINNY_TEST_CODEX").expect("test Codex binary");
+        let home = std::env::var_os("TWINNY_TEST_CODEX_HOME").expect("isolated test home");
+        let mut process = AppServerProcess::spawn(binary, &home, Some(std::path::Path::new(&home)))
+            .await
+            .unwrap();
+        process
+            .initialize(
+                99,
+                json!({"clientInfo":{"name":"twinny-smoke","version":"0.1.0"},"capabilities":null}),
+            )
+            .await
+            .unwrap();
+        let (connection, mut events) = Codex连接::启动(process);
+        let consumer = tokio::spawn(async move { while events.recv().await.is_some() {} });
+        let (first, second) = tokio::time::timeout(Duration::from_secs(30), async {
+            tokio::join!(
+                connection.请求("thread/list", json!({"limit":1})),
+                connection.请求("thread/list", json!({"limit":1}))
+            )
+        })
+        .await
+        .unwrap();
+        assert!(first.unwrap().get("data").is_some());
+        assert!(second.unwrap().get("data").is_some());
+        let started = tokio::time::timeout(
+            Duration::from_secs(30),
+            connection.请求(
+                "thread/start",
+                json!({"cwd": std::path::Path::new(&home).to_str().expect("UTF-8 test home"), "approvalPolicy": "never"}),
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let thread_id = started
+            .pointer("/thread/id")
+            .and_then(Value::as_str)
+            .expect("official thread id");
+        let read = tokio::time::timeout(
+            Duration::from_secs(30),
+            connection.请求(
+                "thread/read",
+                json!({"threadId": thread_id, "includeTurns": false}),
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            read.pointer("/thread/id").and_then(Value::as_str),
+            Some(thread_id)
+        );
+        tokio::time::timeout(
+            Duration::from_secs(30),
+            connection.请求("thread/archive", json!({"threadId": thread_id})),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        connection.关闭().await.unwrap();
+        consumer.await.unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "requires explicitly configured IKunCode test home and a real model request"]
+    async fn 官方会话真实模型轮次及重启恢复() {
+        use crate::codex::connection::Codex连接;
+        use crate::codex::thread::Codex会话;
+        let binary = std::env::var_os("TWINNY_TEST_CODEX").expect("test Codex binary");
+        let home = std::env::var_os("TWINNY_TEST_LIVE_HOME").expect("configured IKunCode home");
+        let cwd = std::env::temp_dir();
+        let mut process = AppServerProcess::spawn(&binary, &cwd, Some(std::path::Path::new(&home)))
+            .await
+            .unwrap();
+        process.initialize(99, json!({"clientInfo":{"name":"twinny-live-smoke","version":"0.1.0"},"capabilities":null})).await.unwrap();
+        let (connection, mut events) = Codex连接::启动(process);
+        let (send, mut receive) = tokio::sync::mpsc::unbounded_channel();
+        let consumer = tokio::spawn(async move {
+            while let Some(event) = events.recv().await {
+                if send.send(event).is_err() {
+                    break;
+                }
+            }
+        });
+        let (会话, started) = Codex会话::新建(connection.clone(), json!({"cwd": cwd.to_str().unwrap(), "model": "gpt-6.1-terra", "modelProvider": "custom", "approvalPolicy": "never", "sandbox": "read-only"}).as_object().unwrap().clone()).await.unwrap();
+        assert_eq!(started["model"], "gpt-6.1-terra");
+        assert_eq!(started["modelProvider"], "custom");
+        assert_eq!(started["reasoningEffort"], "high");
+        let thread_id = 会话.标识().to_owned();
+        let turn = 会话.开始轮次(json!({"effort":"high","input":[{"type":"text","text":"Reply exactly TWINNY_OK and do not use tools.","text_elements":[]}]}).as_object().unwrap().clone()).await.unwrap();
+        let turn_id = turn.pointer("/turn/id").and_then(Value::as_str).unwrap();
+        let mut output = String::new();
+        let status = tokio::time::timeout(Duration::from_secs(90), async {
+            while let Some(event) = receive.recv().await {
+                if let AppServerEvent::Notification(message) = event {
+                    if message["params"]["threadId"] != thread_id.as_str() {
+                        continue;
+                    }
+                    if message["method"] == "item/agentMessage/delta"
+                        && let Some(delta) = message["params"]["delta"].as_str()
+                    {
+                        output.push_str(delta);
+                    }
+                    if message["method"] == "turn/completed"
+                        && message["params"]["turn"]["id"] == turn_id
+                    {
+                        return message["params"]["turn"]["status"].clone();
+                    }
+                }
+            }
+            panic!("event stream ended before turn completion");
+        })
+        .await
+        .expect("live turn timed out");
+        assert_eq!(status, "completed");
+        assert!(
+            output.contains("TWINNY_OK"),
+            "expected streamed model response"
+        );
+        connection.关闭().await.unwrap();
+        consumer.await.unwrap();
+
+        let mut process = AppServerProcess::spawn(&binary, &cwd, Some(std::path::Path::new(&home)))
+            .await
+            .unwrap();
+        process.initialize(99, json!({"clientInfo":{"name":"twinny-live-smoke","version":"0.1.0"},"capabilities":null})).await.unwrap();
+        let (connection, mut events) = Codex连接::启动(process);
+        let consumer = tokio::spawn(async move { while events.recv().await.is_some() {} });
+        let (恢复会话, _) = Codex会话::恢复(connection.clone(), &thread_id, Default::default())
+            .await
+            .unwrap();
+        let 恢复记录 = 恢复会话
+            .读取(json!({"includeTurns":true}).as_object().unwrap().clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            恢复记录.pointer("/thread/id").and_then(Value::as_str),
+            Some(thread_id.as_str())
+        );
+        assert!(
+            恢复记录
+                .pointer("/thread/turns")
+                .and_then(Value::as_array)
+                .is_some_and(|轮次| 轮次.iter().any(|轮次| 轮次["id"] == turn_id))
+        );
+        connection
+            .请求("thread/archive", json!({"threadId":thread_id}))
+            .await
+            .unwrap();
+        connection.关闭().await.unwrap();
+        consumer.await.unwrap();
     }
 
     #[tokio::test]
@@ -1210,6 +1518,171 @@ exec sleep 60"#,
             .terminate_and_wait()
             .await
             .expect("test server should be cleaned up");
+    }
+
+    #[tokio::test]
+    async fn 启动时保留参数路径环境和双向标准流() {
+        let 目录 = std::env::temp_dir().join(format!(
+            "twinny app server 测试 {} {}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&目录).unwrap();
+        let 源码 = 目录.join("fake.rs");
+        let 程序 = 目录.join(if cfg!(windows) {
+            "fake codex.exe"
+        } else {
+            "fake codex"
+        });
+        std::fs::write(&源码, r####"
+use std::io::{self, BufRead};
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    assert_eq!(&args[..6], ["app-server", "--listen", "stdio://", "-c", "features.hooks=true", "-c"]);
+    assert!(args[6].contains(r#"matcher="^Bash$""#));
+    assert!(args[6].contains(r#"command="'path with spaces/it's' \"quoted\" & %SystemRoot%"#));
+    assert!(args[6].contains("timeout=10"));
+    let home = std::path::PathBuf::from(std::env::var_os("CODEX_HOME").unwrap());
+    assert_eq!(std::fs::read_to_string(home.join("identity")).unwrap(), "child");
+    assert_eq!(home, std::env::current_dir().unwrap().join("home 空格"));
+    assert!(std::env::current_dir().unwrap().to_string_lossy().contains("twinny app server 测试"));
+    assert!(std::env::var_os("NO_COLOR").is_some());
+    eprintln!("fake stderr");
+    let mut line = String::new();
+    io::stdin().lock().read_line(&mut line).unwrap();
+    assert!(line.contains("initialize"));
+    println!(r#"{{"id":1,"result":{{"pid":{}}}}}"#, std::process::id());
+    std::thread::sleep(std::time::Duration::from_secs(60));
+}
+"####).unwrap();
+        let 编译 = std::process::Command::new("rustc")
+            .arg(&源码)
+            .arg("-o")
+            .arg(&程序)
+            .status()
+            .unwrap();
+        assert!(编译.success());
+        let 主目录 = 目录.join("home 空格");
+        std::fs::create_dir(&主目录).unwrap();
+        std::fs::write(主目录.join("identity"), "child").unwrap();
+        let mut 进程 = AppServerProcess::启动并配置_bash_钩子(
+            &程序,
+            &目录,
+            Some(std::path::Path::new("home 空格")),
+            Some("'path with spaces/it's' \"quoted\" & %SystemRoot%"),
+        )
+        .await
+        .unwrap();
+        let 结果 = tokio::time::timeout(
+            Duration::from_secs(10),
+            进程.request(1, "initialize", json!({})),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(结果["id"], 1);
+        assert!(结果["result"]["pid"].as_u64().is_some());
+        assert!(
+            matches!(进程.next_event().await.unwrap(), AppServerEvent::Stderr(行) if 行 == "fake stderr")
+        );
+        进程.terminate_and_wait().await.unwrap();
+
+        #[cfg(windows)]
+        {
+            let 脚本 = 目录.join("fake 'codex' with spaces.cmd");
+            std::fs::write(&脚本, "@echo off\r\n\"%~dp0fake codex.exe\" %*\r\n").unwrap();
+            let mut 进程 = AppServerProcess::启动并配置_bash_钩子(
+                &脚本,
+                &目录,
+                Some(&主目录),
+                Some("'path with spaces/it's' \"quoted\" & %SystemRoot%"),
+            )
+            .await
+            .unwrap();
+            let 根句柄 =
+                twinny_win_process::DirectProcessHandle::open(进程.child.id().unwrap()).unwrap();
+            let 响应 = tokio::time::timeout(
+                Duration::from_secs(10),
+                进程.request(1, "initialize", json!({})),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            let 后代编号 = 响应["result"]["pid"].as_u64().unwrap() as u32;
+            assert_ne!(进程.child.id().unwrap(), 后代编号);
+            let 后代句柄 = twinny_win_process::DirectProcessHandle::open(后代编号).unwrap();
+            assert!(
+                matches!(进程.next_event().await.unwrap(), AppServerEvent::Stderr(行) if 行 == "fake stderr")
+            );
+            进程.terminate_and_wait().await.unwrap();
+            assert!(根句柄.has_exited().unwrap());
+            assert!(后代句柄.has_exited().unwrap());
+        }
+        std::fs::remove_dir_all(目录).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn 相对命令入口沿用_process_spec_的解析方式() {
+        use crate::process::ProcessSpec;
+        use tokio::io::AsyncBufReadExt;
+
+        let 名称 = format!(
+            "twinny relative cmd {} {}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let 根目录 = std::env::current_dir().unwrap().join(&名称);
+        let 工作目录 = 根目录.join("工作目录 含空格");
+        let 子目录 = 工作目录.join(&名称);
+        std::fs::create_dir_all(&子目录).unwrap();
+        for (位置, 来源) in [(&根目录, "parent"), (&子目录, "child")] {
+            std::fs::write(
+                位置.join("codex entry.cmd"),
+                format!(
+                    "@echo off\r\nset /p request=\r\necho {{\"id\":1,\"result\":{{\"source\":\"{来源}\"}}}}\r\nset /p hold=\r\n"
+                ),
+            )
+            .unwrap();
+        }
+        let 相对程序 = std::path::Path::new(".")
+            .join(&名称)
+            .join("codex entry.cmd");
+        let mut 基准 = ProcessSpec::new(&相对程序, &工作目录)
+            .args(app_server_args())
+            .spawn()
+            .unwrap();
+        let mut 基准输入 = 基准.take_stdin().unwrap();
+        let mut 基准输出 = BufReader::new(基准.take_stdout().unwrap());
+        基准输入.write_all(b"request\n").await.unwrap();
+        let mut 基准行 = String::new();
+        tokio::time::timeout(Duration::from_secs(10), 基准输出.read_line(&mut 基准行))
+            .await
+            .unwrap()
+            .unwrap();
+        let 基准结果: Value = serde_json::from_str(&基准行).unwrap();
+        assert_eq!(基准结果["result"]["source"], "parent");
+        基准.terminate_and_wait().await.unwrap();
+
+        let mut 应用服务 = AppServerProcess::spawn(&相对程序, &工作目录, None)
+            .await
+            .unwrap();
+        let 响应 = tokio::time::timeout(
+            Duration::from_secs(10),
+            应用服务.request(1, "initialize", json!({})),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(响应, 基准结果);
+        应用服务.terminate_and_wait().await.unwrap();
+        std::fs::remove_dir_all(根目录).unwrap();
     }
 
     #[test]
@@ -1392,6 +1865,7 @@ exec sleep 60"#,
             &response,
             Err(AppServerError::Remote { 错误 }) if 错误 == &expected
         ));
+        assert!(!format!("{:?}", response.as_ref().unwrap_err()).contains("denied"));
         assert!(!response.unwrap_err().to_string().contains("denied"));
         process.terminate_and_wait().await.unwrap();
 
@@ -1403,6 +1877,7 @@ exec sleep 60"#,
             &response,
             Err(AppServerError::Remote { 错误 }) if 错误 == &expected
         ));
+        assert!(!format!("{:?}", response.as_ref().unwrap_err()).contains("denied"));
         assert!(!response.unwrap_err().to_string().contains("denied"));
         process.terminate_and_wait().await.unwrap();
     }

@@ -1,0 +1,25 @@
+name: 构建原生桥接
+description: 在目标平台构建锁定依赖的桥接程序
+inputs:
+  target:
+    description: 预期的原生 Rust 目标
+    required: true
+runs:
+  using: composite
+  steps:
+    - uses: dtolnay/rust-toolchain@stable
+    - name: 核对运行器并构建
+      shell: pwsh
+      env:
+        NATIVE_TARGET: ${{ inputs.target }}
+      run: |
+        $hostLine = rustc -vV | Select-String '^host: '
+        if ($LASTEXITCODE -ne 0 -or "$hostLine" -ne "host: $env:NATIVE_TARGET") { throw "原生运行器目标不匹配: $hostLine" }
+        cargo build --release --locked -p twinny-core --bin twinny-app-server-bridge --target $env:NATIVE_TARGET
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    - uses: actions/upload-artifact@v4
+      with:
+        name: native-${{ inputs.target }}
+        path: target/${{ inputs.target }}/release/twinny-app-server-bridge${{ runner.os == 'Windows' && '.exe' || '' }}
+        if-no-files-found: error
+        retention-days: 7

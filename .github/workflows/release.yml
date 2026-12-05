@@ -27,8 +27,30 @@ concurrency:
   queue: max
 
 jobs:
+  native:
+    name: 构建原生桥接 (${{ matrix.target }})
+    if: github.repository_id == '1475715305' && github.ref == 'refs/heads/main'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-22.04, target: x86_64-unknown-linux-gnu }
+          - { os: windows-latest, target: x86_64-pc-windows-msvc }
+          - { os: macos-15-intel, target: x86_64-apple-darwin }
+          - { os: macos-15, target: aarch64-apple-darwin }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/build-native-bridge
+        with:
+          target: ${{ matrix.target }}
+
   build:
     name: 构建并验收发行包
+    needs: native
     if: github.repository_id == '1475715305' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -94,11 +116,16 @@ jobs:
           node --test scripts/生成Alpha版本.test.mjs
           uv run --locked python -B -m unittest discover -s scripts -p 'test_*.py'
 
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: native-*
+          path: native-artifacts
       - name: 构建并校验发行归档
         uses: ./.github/actions/build-release
         with:
           version: ${{ steps.version.outputs.version }}
           artifact-directory: artifacts
+          native-artifacts: native-artifacts
 
       - name: 验证待发布离线包
         env:
@@ -128,7 +155,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: [ubuntu-latest, macos-latest, windows-latest, macos-15-intel]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7

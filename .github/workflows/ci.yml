@@ -17,14 +17,40 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  native:
+    name: 构建原生桥接 (${{ matrix.target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-22.04, target: x86_64-unknown-linux-gnu }
+          - { os: windows-latest, target: x86_64-pc-windows-msvc }
+          - { os: macos-15-intel, target: x86_64-apple-darwin }
+          - { os: macos-15, target: aarch64-apple-darwin }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/build-native-bridge
+        with:
+          target: ${{ matrix.target }}
+
   verify:
     name: 类型检查、测试与构建
+    needs: native
+    if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 15
     outputs:
       version: ${{ steps.candidate.outputs.version }}
 
     steps:
+      - name: 核验原生构建状态
+        if: needs.native.result != 'success'
+        shell: bash
+        run: exit 1
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
@@ -71,11 +97,16 @@ jobs:
           uv run --locked python -B -m unittest discover -s scripts -p 'test_*.py'
           node scripts/check-rust-migration-guard.mjs
 
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: native-*
+          path: native-artifacts
       - name: Dry Run 构建并校验发行归档
         uses: ./.github/actions/build-release
         with:
           version: ${{ steps.candidate.outputs.version }}
           artifact-directory: artifacts
+          native-artifacts: native-artifacts
 
       - name: 验证候选离线安装
         env:
@@ -100,9 +131,43 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  package-intel-acceptance:
+    name: 候选包安装检查 (macos-15-intel)
+    needs: verify
+    runs-on: macos-15-intel
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v10.4.2
+        with:
+          version-file: "pyproject.toml"
+          enable-cache: true
+          cache-python: true
+      - name: 同步 Python 工具链
+        run: uv sync --locked
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "22.18.0"
+      - uses: actions/download-artifact@v4
+        with:
+          name: candidate-release-${{ needs.verify.outputs.version }}
+          path: artifacts
+      - name: 空缓存安装、加载、重装及卸载
+        shell: pwsh
+        env:
+          RELEASE_VERSION: ${{ needs.verify.outputs.version }}
+        run: |
+          uv run --locked python scripts/发行渠道.py artifact $env:RELEASE_VERSION artifacts
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node scripts/verify-offline-package.mjs "artifacts/codex-twinny-bridge-$env:RELEASE_VERSION.tgz"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
   package-acceptance:
     name: 候选包安装检查 (${{ matrix.os }})
-    needs: verify
+    needs: [verify, package-intel-acceptance]
+    if: always()
     strategy:
       fail-fast: false
       matrix:
@@ -110,6 +175,10 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     steps:
+      - name: 核验候选包及 Intel 验收状态
+        if: needs.verify.result != 'success' || needs.package-intel-acceptance.result != 'success'
+        shell: pwsh
+        run: exit 1
       - uses: actions/checkout@v7
         with:
           persist-credentials: false

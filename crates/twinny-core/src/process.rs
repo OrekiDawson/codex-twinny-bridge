@@ -1550,7 +1550,8 @@ mod tests {
             .unwrap();
         assert!(开始时间.elapsed() < Duration::from_millis(250));
 
-        let 状态 = tokio::time::timeout(Duration::from_secs(8), 子进程.wait())
+        // 回退依次等待 taskkill 和作业对象回收，各自最长 10 秒。
+        let 状态 = tokio::time::timeout(Duration::from_secs(25), 子进程.wait())
             .await
             .expect("background taskkill did not stop and reap the child")
             .unwrap();

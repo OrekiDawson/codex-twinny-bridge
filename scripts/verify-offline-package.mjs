@@ -65,6 +65,18 @@ try {
   if (上一版本 && readFileSync(marker, "utf8") !== "preserve user data\n") throw new Error("User data marker changed during GitHub stable upgrade");
   const actualVersion = installedCommandVersion();
   if (actualVersion !== installedVersion) throw new Error(`Version mismatch: ${actualVersion} != ${installedVersion}`);
+  const target = {
+    "linux:x64": "x86_64-unknown-linux-gnu",
+    "win32:x64": "x86_64-pc-windows-msvc",
+    "darwin:x64": "x86_64-apple-darwin",
+    "darwin:arm64": "aarch64-apple-darwin"
+  }[`${process.platform}:${process.arch}`];
+  if (!target) throw new Error(`Unsupported native bridge platform: ${process.platform}:${process.arch}`);
+  const bridge = path.join(packageDir, "dist", "native", target, `twinny-app-server-bridge${process.platform === "win32" ? ".exe" : ""}`);
+  const probe = spawnSync(bridge, [], { encoding: "utf8", timeout: 10000, windowsHide: process.platform === "win32" });
+  if (probe.error || probe.status !== 1) throw new Error(`Native bridge failed to start: ${probe.error ?? probe.status}`);
+  const response = JSON.parse(probe.stdout.trim());
+  if (response.type !== "error" || response.message !== "missing --codex") throw new Error("Unexpected native bridge response");
   run(process.execPath, ["--input-type=module", "-e",
     "import { pathToFileURL } from 'node:url'; await import(pathToFileURL(process.argv[1]).href)",
     path.join(packageDir, "dist", "app", "daemon.js")]);

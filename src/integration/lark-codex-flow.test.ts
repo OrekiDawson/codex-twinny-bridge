@@ -1400,7 +1400,7 @@ describe("Lark to Codex integration flow", () => {
     ]));
   });
 
-  it("keeps compact traffic ordered: ordinary messages queue, steer is rejected, and stop interrupts compact", async () => {
+  it("keeps compact traffic ordered: ordinary and steer messages queue, and stop interrupts compact", async () => {
     const harness = await IntegrationHarness.create(jsonl(
       {
         profile: "guest",
@@ -1471,14 +1471,23 @@ describe("Lark to Codex integration flow", () => {
       (trace) => trace.some((entry) => entry.kind === "codex.in" && traceText(entry).includes("compact_1") && traceText(entry).includes("turn/started")),
       "compact started notification"
     );
+    await harness.waitForExpect(() => {
+      expect(harness.repository.getLarkMessageById("m_compact")).toMatchObject({ codexTurnId: "compact_1" });
+    });
 
     await harness.dispatchLarkJsonl(jsonl({
       event: "im.message.receive_v1",
-      data: receiveMessageEvent({ eventId: "e_compact_steer", messageId: "m_compact_steer", text: "/steer" })
+      data: receiveMessageEvent({ eventId: "e_compact_steer", messageId: "m_compact_steer", text: "/steer adjust the task" })
     }));
+    await harness.waitForExpect(() => {
+      expect(harness.repository.getLarkMessageById("m_compact_steer")).toMatchObject({ status: "queued" });
+    });
     await harness.waitForTrace(
-      (trace) => larkOut(trace).some((entry) => entry.path === "/im/v1/messages/m_compact_steer/reply" && traceText(entry).includes("compact")),
-      "compact steer rejection"
+      (trace) => larkOut(trace).some((entry) =>
+        entry.method === "POST" && entry.path === "/im/v1/messages/m_compact_steer/reactions" &&
+        asRecord(asRecord(entry.body)?.reaction_type)?.emoji_type === "OneSecond"
+      ),
+      "compact steer queued reaction"
     );
 
     await harness.dispatchLarkJsonl(jsonl({
@@ -1500,6 +1509,7 @@ describe("Lark to Codex integration flow", () => {
     await harness.releaseFakeTurn();
     await harness.waitForExpect(() => {
       expect(harness.repository.getLarkMessageById("m_compact_during")).toMatchObject({ status: "cleared" });
+      expect(harness.repository.getLarkMessageById("m_compact_steer")).toMatchObject({ status: "cleared" });
       expect(harness.repository.getLarkMessageById("m_compact")).toMatchObject({ status: "interrupted" });
     });
 

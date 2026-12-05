@@ -65,6 +65,7 @@ export interface CodexProtocolClientOptions {
   requestTimeoutMs?: number;
   requestIdPrefix?: string;
   logger?: Pick<Logger, "warn">;
+  bridgeControl?: { method: string; onEvent: (event: unknown) => void };
 }
 
 export interface CodexProtocolClientEvents {
@@ -100,6 +101,7 @@ export class CodexProtocolClient extends EventEmitter {
   private readonly requestTimeoutMs: number;
   private readonly requestIdPrefix: string;
   private readonly log: Pick<Logger, "warn">;
+  private readonly bridgeControl: CodexProtocolClientOptions["bridgeControl"];
   private nextRequestId = 1;
   private readLoopDone: Promise<void> | undefined;
   private closed = false;
@@ -115,6 +117,7 @@ export class CodexProtocolClient extends EventEmitter {
     this.requestTimeoutMs = options.requestTimeoutMs ?? 120_000;
     this.requestIdPrefix = options.requestIdPrefix ?? "twinny";
     this.log = options.logger ?? defaultLogger;
+    this.bridgeControl = options.bridgeControl;
     this.writable.on("error", (error: Error) => this.failWritable(error));
     this.writable.on("close", () => this.failWritable(new Error("Codex stdin closed")));
   }
@@ -274,6 +277,10 @@ export class CodexProtocolClient extends EventEmitter {
     }
 
     const message = parsed as unknown as CodexIncomingMessage;
+    if (this.bridgeControl && isNotificationMessage(message) && message.method === this.bridgeControl.method) {
+      this.bridgeControl.onEvent(message.params);
+      return;
+    }
     this.emit("message", message);
 
     if (isResponseMessage(message)) {

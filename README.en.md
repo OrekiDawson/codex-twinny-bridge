@@ -53,6 +53,8 @@ codex-twinny-bridge install
 
 For offline installation, download the complete `.tgz` for the desired version from [GitHub Releases](https://github.com/OrekiDawson/Twinny/releases), transfer it to the target machine, and use its actual path:
 
+The release package includes native bridge executables for Linux x64, Windows x64, and macOS Intel and Apple Silicon.
+
 ```sh
 npm install -g "./codex-twinny-bridge-VERSION.tgz" --offline --no-audit --no-fund
 codex-twinny-bridge install

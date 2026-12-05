@@ -8,6 +8,9 @@ inputs:
     description: 发行归档输出目录
     required: false
     default: artifacts
+  native-artifacts:
+    description: 各平台原生桥接构建产物目录
+    required: true
 runs:
   using: composite
   steps:
@@ -16,6 +19,7 @@ runs:
       env:
         RELEASE_VERSION: ${{ inputs.version }}
         ARTIFACT_DIRECTORY: ${{ inputs.artifact-directory }}
+        TWINNY_NATIVE_ARTIFACTS: ${{ inputs.native-artifacts }}
       run: |
         set -euo pipefail
         pnpm build --version "$RELEASE_VERSION"
